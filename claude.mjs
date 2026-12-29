@@ -28,6 +28,7 @@ export class ClaudePlan extends Plan {
     super({ app, bin, name: 'claude' })
     this.owner = 'Claude'
     this.program = 'Claude Code'
+    this.guide = 'https://code.claude.com/docs/en/setup'
     this.signIn = 'Open Terminal, type claude, and sign in.'
   }
   covers(model) { return /^anthropic\//.test(model) }

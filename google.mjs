@@ -31,6 +31,7 @@ export class GooglePlan extends Plan {
     super({ app, bin, name: 'agy' })
     this.owner = 'Google'
     this.program = 'Google’s Antigravity program'
+    this.guide = 'https://antigravity.google/docs/cli-install'
     this.signIn = 'Open Terminal, type agy, and sign in.'
   }
   covers(model) { return /^google\//.test(model) }

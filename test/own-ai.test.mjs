@@ -1,10 +1,12 @@
-// Pretend programs stand in for Claude Code and Antigravity, so nothing here reaches an AI or a plan.
+// Pretend programs stand in for Claude Code and Antigravity, and a pretend OpenAI for the real one, so nothing here reaches an AI or a plan.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
-import { ClaudePlan, GooglePlan, OpenRouter, OwnAI } from '../index.mjs'
+import { createHash, generateKeyPairSync, sign } from 'node:crypto'
+import { ChatGPTPlan, ClaudePlan, GooglePlan, OpenRouter, OwnAI } from '../index.mjs'
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'own-ai-test-'))
 process.on('exit', () => fs.rmSync(tmp, { recursive: true, force: true }))
@@ -88,10 +90,93 @@ test('OpenRouter: asks privately, reads the answer, and explains failures', asyn
   await assert.rejects(new OpenRouter({ key: () => '' }).ask({ model: GEMINI, messages: ask('hi'), schema: {} }), { kind: 'key' })
 })
 
+// OpenAI's sign-in and its API. What it was asked is in `asked`, and `next` changes how it answers.
+async function openai(t) {
+  const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 }), b64 = o => Buffer.from(JSON.stringify(o)).toString('base64url')
+  const me = { asked: [], next: {}, sub: 'me', scope: 'openid email chatgpt.tokens.use.direct', renewals: 0 }, codes = new Map()
+  const server = http.createServer(async (q, r) => {
+    let b = ''; for await (const d of q) b += d
+    const u = new URL(q.url, me.url), say = (o, status = 200) => r.writeHead(status).end(JSON.stringify(o))
+    if (u.pathname === '/.well-known/openid-configuration') return say({ issuer: 'https://openai.test', jwks_uri: `${me.url}/keys`, revocation_endpoint: `${me.url}/revoke` })
+    if (u.pathname === '/keys') return say({ keys: [{ ...publicKey.export({ format: 'jwk' }), kid: 'k' }] })
+    if (u.pathname === '/revoke') { me.revoked = Object.fromEntries(new URLSearchParams(b)); return r.end() }
+    if (u.pathname === '/api/accounts/oauth/token') {
+      const f = Object.fromEntries(new URLSearchParams(b)), t = { access_token: `a${++me.renewals}`, refresh_token: `r${me.renewals}`, expires_in: 3600, scope: me.scope }
+      me.asked.push(f)
+      if (me.next.token) return say({ error: me.next.token }, 400)
+      if (f.grant_type === 'refresh_token') return say(t)
+      const a = codes.get(f.code)
+      if (createHash('sha256').update(f.code_verifier).digest('base64url') !== a.code_challenge || f.redirect_uri !== a.redirect_uri) return say({ error: 'invalid_grant' }, 400)
+      const body = `${b64({ alg: 'RS256', kid: 'k' })}.${b64({ iss: 'https://openai.test', aud: f.client_id, nonce: me.next.nonce || a.nonce, sub: me.sub, email: 'reader@example.com', exp: Date.now() / 1000 + 60 })}`
+      return say({ ...t, id_token: `${body}.${sign('sha256', Buffer.from(body), privateKey).toString('base64url')}` })
+    }
+    if (u.pathname === '/v1/models') return say({ models: [{ slug: 'gpt-x', display_name: 'GPT X', visibility: 'list' }, { slug: 'hidden', display_name: 'H', visibility: 'hide' }] })
+    const got = JSON.parse(b); me.asked.push({ ...got, token: q.headers.authorization })
+    if (me.next.status) { const n = me.next; me.next = n.then || {}; return say(n.body || {}, n.status) }
+    const send = o => r.write(`event: x\ndata: ${JSON.stringify(o)}\n\n`)
+    if (me.next.failed) { send({ type: 'response.failed', response: { error: { code: me.next.failed } } }); return r.end() }
+    send({ type: 'response.output_item.done', item: { type: 'reasoning' } })
+    send({ type: 'response.output_item.done', item: { type: 'message', content: [{ type: 'output_text', text: '{"x":"é"}', annotations: [{ type: 'url_citation', url: 'https://a.example', title: 'A' }] }] } })
+    if (!me.next.cut) send({ type: 'response.completed', response: { usage: { input_tokens: 4, output_tokens: 2 } } })
+    r.end()
+  })
+  await new Promise(done => server.listen(0, '127.0.0.1', done)); t.after(() => { server.closeAllConnections(); server.close() })
+  me.url = `http://127.0.0.1:${server.address().port}`
+  // The browser: the person signs in, and is sent back to the app.
+  me.browser = (more = {}) => async url => {
+    const a = me.seen = Object.fromEntries(new URL(url).searchParams), code = `c${codes.size}`; codes.set(code, a)
+    const back = q => fetch(`${a.redirect_uri}?${new URLSearchParams(q)}`)
+    assert.equal((await back({ code: 'x', state: 'forged' })).status, 404)
+    me.page = back({ state: a.state, ...(a.client_id === 'dynamic_agent_client' ? { client_id: 'oaiapp_1' } : {}), ...(more.error ? more : { code }) }).then(r => r.text())
+  }
+  me.plan = folder => new ChatGPTPlan({ title: 'Test App', folder, auth: me.url, api: `${me.url}/v1` })
+  return me
+}
+
+test('ChatGPT plan: signs in through the browser, keeps it privately, and asks', async t => {
+  const o = await openai(t), dir = path.join(tmp, 'gpt'), plan = o.plan(dir)
+  assert.equal(plan.kind, ''); await assert.rejects(plan.ask({ model: 'openai/gpt-x', messages: ask('hi'), schema: {} }), /signed out/)
+  await plan.signIn({ open: o.browser() })
+  assert.deepEqual([o.seen.client_id, o.seen.agent_name_hint, o.seen.resource], ['dynamic_agent_client', 'Test App', `${o.url}/v1`]); assert.match(o.seen.ext_agent_host_id, /^urn:uuid:/); assert.match(await o.page, /You’re signed in/)
+  assert.deepEqual([plan.kind, plan.account, plan.models], ['chatgpt', 'reader@example.com', [{ id: 'openai/gpt-x', name: 'GPT X' }]])
+  assert.equal(fs.statSync(path.join(dir, 'chatgpt.json')).mode & 0o777, 0o600)
+  const again = o.plan(dir), picture = { type: 'image_url', image_url: { url: 'data:image/png;base64,eA==' } }
+  const r = await again.ask({ model: 'openai/gpt-x', messages: ask([{ type: 'text', text: 'hi' }, picture]), schema: { type: 'object' } }), q = o.asked.at(-1)
+  assert.deepEqual([r.data, r.found, r.in, r.out, r.cost], [{ x: 'é' }, [{ title: 'A', url: 'https://a.example' }], 4, 2, 0])
+  assert.deepEqual([q.model, q.instructions, q.store, q.stream, q.token, q.input[0].content.map(c => c.type)], ['gpt-x', 'Be brief.', false, true, 'Bearer a1', ['input_text', 'input_image']])
+})
+
+test('ChatGPT plan: renews the sign-in once, explains failures, and signs out', async t => {
+  const o = await openai(t), plan = o.plan(path.join(tmp, 'gpt2')), say = () => plan.ask({ model: 'openai/gpt-x', messages: ask('hi'), schema: {} }), error = code => ({ status: 400, body: { error: { code } } })
+  await plan.signIn({ open: o.browser() })
+  plan.save({ until: 0 }); await Promise.all([say(), say()]); assert.equal(o.asked.filter(a => a.grant_type === 'refresh_token').length, 1); assert.equal(plan.saved.refresh, 'r2')
+  o.next = { status: 401 }; assert.ok((await say()).data); assert.equal(plan.saved.access, 'a3')
+  o.next = { status: 401, then: { status: 401 } }; await assert.rejects(say(), /didn’t accept your sign-in/)
+  o.next = { failed: 'subscription_sharing_usage_limit_exceeded' }; await assert.rejects(say(), e => e.kind === 'plan' && /limit of your ChatGPT plan/.test(e.message))
+  o.next = error('subscription_sharing_user_not_eligible'); await assert.rejects(say(), /can’t be used in other apps/)
+  o.next = { cut: true }; await assert.rejects(say(), { kind: 'network' })
+  o.next = { token: 'server_error' }; plan.save({ until: 0 }); await assert.rejects(say(), { kind: 'network' }); assert.equal(plan.kind, 'chatgpt', 'a passing problem doesn’t sign anyone out')
+  o.next = { token: 'refresh_token_reused' }; await assert.rejects(say(), /signed out/); assert.equal(plan.kind, '')
+  o.next = {}; await plan.signIn({ open: o.browser() }); assert.deepEqual([o.seen.client_id, o.seen.login_hint, o.seen.agent_name_hint], ['oaiapp_1', 'reader@example.com', undefined])
+  await plan.signOut(); assert.equal(o.revoked.client_id, 'oaiapp_1'); assert.deepEqual([plan.kind, plan.saved.access, plan.account], ['', '', 'reader@example.com'])
+})
+
+test('ChatGPT plan: a sign-in that’s refused, forged, incomplete or for someone else changes nothing', async t => {
+  const o = await openai(t), plan = o.plan(path.join(tmp, 'gpt3')), go = more => plan.signIn({ open: o.browser(more) })
+  await assert.rejects(go({ error: 'access_denied' }), /turned down/); assert.match(await o.page, /didn’t work/)
+  o.next = { nonce: 'wrong' }; await assert.rejects(go(), /couldn’t sign you in/); assert.equal(plan.kind, '')
+  o.next = {}; const scope = o.scope; o.scope = 'openid email'; await assert.rejects(go(), /permission/); assert.equal(plan.kind, '')
+  o.scope = scope; await go(); assert.equal(o.seen.prompt, 'consent'); assert.equal(plan.kind, 'chatgpt')
+  o.sub = 'other'; await assert.rejects(go(), /different ChatGPT account/); assert.equal(plan.saved.sub, 'me')
+  await plan.signIn({ open: o.browser(), other: true }); assert.equal(plan.saved.sub, 'other')
+  const first = plan.signIn({ open: () => {} }), stopped = assert.rejects(first, { kind: 'stopped' }); await new Promise(r => setTimeout(r, 50)); await go(); await stopped
+})
+
 test('ways: lists each way, whether it’s ready, and only the models it can reach', async () => {
   const ai = new OwnAI({ app: 'test', programs: { claude, google: '/no/agy' } })
   assert.equal(await ai.check(), true)
-  const [c, g, o] = ai.ways()
+  const [c, g, o] = ai.ways(), all = new OwnAI({ app: 'test', title: 'Test', folder: tmp, programs: { claude, google: '/no/agy' } }).ways()
+  assert.deepEqual([all[0].id, all[0].installed, all[0].ready], ['chatgpt', true, false]); assert.ok(all[0].models.length)
   assert.deepEqual([c.ready, g.installed, g.ready, o.ready], [true, false, false, false])
   assert.ok(c.models.every(m => m.id.startsWith('anthropic/'))); assert.ok(o.models.length > c.models.length)
   assert.ok((await ai.ask({ way: 'claude', model: CLAUDE, messages: ask('hi'), schema: {} })).data)

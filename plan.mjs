@@ -15,7 +15,7 @@ const clock = seconds => {
 }
 
 export class Plan {
-  /** A subclass sets owner, program and signIn, and has covers(model), check() and ask(). */
+  /** A subclass sets owner, program, signIn and guide (a page about installing it), and has covers(model), check() and ask(). */
   constructor({ app, bin, name }) {
     const usual = ['.local/bin', `.${name}/local`].map(p => path.join(os.homedir(), p, name))
     this.app = app
@@ -28,6 +28,7 @@ export class Plan {
   }
 
   get bin() { return this.bins.find(b => fs.existsSync(b)) }
+  get installed() { return !!this.bin }
 
   start(args, cwd, env = {}) {
     if (!this.bin) throw new AIError(`${this.program} isn’t installed on this computer.`, 'plan')
