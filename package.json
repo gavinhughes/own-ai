@@ -1,0 +1,11 @@
+{
+  "name": "own-ai",
+  "version": "0.1.0",
+  "description": "Lets a Mac or Linux app use the AI plan a person already pays for, or their API key, through one call.",
+  "type": "module",
+  "exports": "./index.mjs",
+  "files": ["index.mjs", "error.mjs", "plan.mjs", "claude.mjs", "google.mjs", "openrouter.mjs"],
+  "scripts": { "test": "node --test" },
+  "engines": { "node": ">=22" },
+  "license": "MIT"
+}
